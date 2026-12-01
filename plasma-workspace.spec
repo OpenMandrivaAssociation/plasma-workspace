@@ -37,6 +37,7 @@ BuildRequires: cmake(KF6Parts)
 BuildRequires: cmake(PlasmaActivities) >= 6.8
 BuildRequires: cmake(PlasmaActivitiesStats) >= 6.8
 BuildRequires: cmake(KF6Auth)
+BuildRequires: cmake(KF6Archive)
 BuildRequires: cmake(KF6Notifications)
 BuildRequires: cmake(KF6ItemModels)
 BuildRequires: cmake(KF6TextEditor)
