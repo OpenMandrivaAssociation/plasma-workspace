@@ -15,8 +15,8 @@
 %define libklipper %mklibname klipper
 
 Name: plasma-workspace
-Version: 6.8.3
-Release: %{?git:0.%{git}.}2
+Version: 6.8.4
+Release: %{?git:0.%{git}.}1
 %if 0%{?git:1}
 Source0:	https://invent.kde.org/plasma/plasma-workspace/-/archive/%{gitbranch}/plasma-workspace-%{gitbranchd}.tar.bz2#/plasma-workspace-%{git}.tar.bz2
 %else
@@ -211,6 +211,9 @@ plasma-workspace-6.8.1-x11-scale-dpi.patch
 # X11: start the screen locker from ksmserver, and leave the session when
 # graphical-session.target stops so SDDM can take the VT back.
 plasma-workspace-6.8.3-x11-session-lifecycle.patch
+# X11: publish the saved cursor theme at the scaled device size, and start
+# kcminit so Xcursor.* and Xft.dpi exist before clients. Wayland is unchanged.
+plasma-workspace-6.8.3-x11-cursor-scale.patch
 # FIXME this needs to be redone properly (OM theme)
 # plasma-workspace-5.8.0-use-openmandriva-icon-and-background.patch
 

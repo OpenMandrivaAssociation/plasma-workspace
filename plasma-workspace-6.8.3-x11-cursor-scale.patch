@@ -1,0 +1,267 @@
+diff -ruN a/kcms/cursortheme/xcursor/themeapplicator.cpp b/kcms/cursortheme/xcursor/themeapplicator.cpp
+--- a/kcms/cursortheme/xcursor/themeapplicator.cpp	2026-11-16 13:16:17.470730995 +0100
++++ b/kcms/cursortheme/xcursor/themeapplicator.cpp	2026-11-16 13:27:14.920082973 +0100
+@@ -87,12 +87,25 @@
+         u"bottom_side"_s,
+         u"bottom_left_corner"_s,
+         u"left_side"_s,
++        u"blank"_s,
++        u"dnd-copy"_s,
++        u"dnd-move"_s,
++        u"dnd-link"_s,
+         u"question_arrow"_s,
+         u"pirate"_s,
+     };
+ 
++    // size is the logical kcminputrc value. Load device pixels so a stale
++    // XCURSOR_SIZE cannot keep the previous theme's images.
++    const int logicalSize = size > 0 ? size : 24;
++    const int deviceSize = x11CursorDeviceSize(logicalSize);
++
+     for (const QString &name : names) {
+-        XFixesChangeCursorByName(x11App->display(), theme->loadCursor(name, size), QFile::encodeName(name).constData());
++        const qulonglong cursor = theme->loadCursor(name, deviceSize);
++        if (!cursor) {
++            continue;
++        }
++        XFixesChangeCursorByName(x11App->display(), cursor, QFile::encodeName(name).constData());
+     }
+ 
+     return true;
+diff -ruN a/kcms/krdb/krdb.cpp b/kcms/krdb/krdb.cpp
+--- a/kcms/krdb/krdb.cpp	2026-11-16 13:16:17.475848461 +0100
++++ b/kcms/krdb/krdb.cpp	2026-11-16 13:42:26.905922368 +0100
+@@ -34,13 +34,18 @@
+ 
+ #include <QByteArray>
+ #include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusMetaType>
++#include <QDBusPendingCall>
+ #include <QDateTime>
+ #include <QDebug>
+ #include <QLocale>
++#include <QMap>
+ #include <QPixmap>
+ #include <QSaveFile>
+ #include <QTemporaryFile>
+ #include <QTextStream>
++#include <QVariant>
+ 
+ #include <KColorScheme>
+ #include <KConfig>
+@@ -381,6 +386,78 @@
+     return dpi;
+ }
+ 
++namespace
++{
++// First positive ScreenScaleFactors entry. That is the factor Qt UI uses.
++// ScaleFactor is only the fallback. Do not consult forceFontDPI: a stored 0
++// means "do not force a DPI", not "the pointer stays at 96 dpi".
++qreal x11GlobalScale()
++{
++    KConfig globals(QStringLiteral("kdeglobals"));
++    const KConfigGroup kscreen = globals.group(QStringLiteral("KScreen"));
++    const QString factors = kscreen.readEntry(QStringLiteral("ScreenScaleFactors"), QString());
++    const auto parts = factors.split(QLatin1Char(';'), Qt::SkipEmptyParts);
++    for (const QString &part : parts) {
++        const int eq = part.indexOf(QLatin1Char('='));
++        if (eq < 0) {
++            continue;
++        }
++        bool ok = false;
++        const qreal value = QLocale::c().toDouble(part.mid(eq + 1), &ok);
++        if (ok && value > 0.0) {
++            return value;
++        }
++    }
++    if (kscreen.hasKey(QStringLiteral("ScaleFactor"))) {
++        const qreal scale = kscreen.readEntry(QStringLiteral("ScaleFactor"), 1.0);
++        if (scale > 0.0) {
++            return scale;
++        }
++    }
++    return 1.0;
++}
++
++// libXcursor prefers XCURSOR_* over xrdb, so a later theme or scale change
++// has to update the process env, the systemd manager and dbus activation.
++// Only these two variables: pushing the whole environment would clobber the session.
++void publishX11CursorEnv(const QString &theme, int deviceSize)
++{
++    const QByteArray sizeBytes = QByteArray::number(deviceSize);
++    qputenv("XCURSOR_THEME", theme.toUtf8());
++    qputenv("XCURSOR_SIZE", sizeBytes);
++
++    const QString sizeText = QString::fromLatin1(sizeBytes);
++    qDBusRegisterMetaType<QMap<QString, QString>>();
++
++    QMap<QString, QString> env;
++    env.insert(QStringLiteral("XCURSOR_THEME"), theme);
++    env.insert(QStringLiteral("XCURSOR_SIZE"), sizeText);
++
++    QDBusMessage activation = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
++                                                             QStringLiteral("/org/freedesktop/DBus"),
++                                                             QStringLiteral("org.freedesktop.DBus"),
++                                                             QStringLiteral("UpdateActivationEnvironment"));
++    activation.setArguments({QVariant::fromValue(env)});
++    QDBusConnection::sessionBus().asyncCall(activation);
++
++    QDBusMessage systemd = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
++                                                          QStringLiteral("/org/freedesktop/systemd1"),
++                                                          QStringLiteral("org.freedesktop.systemd1.Manager"),
++                                                          QStringLiteral("SetEnvironment"));
++    systemd.setArguments({QStringList{QStringLiteral("XCURSOR_THEME=") + theme, QStringLiteral("XCURSOR_SIZE=") + sizeText}});
++    QDBusConnection::sessionBus().asyncCall(systemd);
++}
++}
++
++int x11CursorDeviceSize(int logicalSize)
++{
++    if (logicalSize <= 0 || KWindowSystem::isPlatformWayland()) {
++        return logicalSize;
++    }
++    const int device = qRound(logicalSize * x11GlobalScale());
++    return device > 0 ? device : logicalSize;
++}
++
+ void runRdb(unsigned int flags)
+ {
+     // Obtain the application palette that is about to be set.
+@@ -426,9 +503,17 @@
+     int cursorSize = mousecfg.readEntry("cursorSize", 24);
+ 
+     if (KWindowSystem::isPlatformWayland()) {
++        // XCURSOR_SIZE is logical on Wayland. Publishing the Xwayland device
++        // size would scale the pointer a second time.
+         KConfig kwinConfig(QStringLiteral("kwinrc"));
+         KConfigGroup xwaylandGroup(&kwinConfig, u"Xwayland"_s);
+         cursorSize *= xwaylandGroup.readEntry("Scale", 1.0);
++    } else {
++        if (cursorSize <= 0) {
++            cursorSize = 24;
++        }
++        cursorSize = x11CursorDeviceSize(cursorSize);
++        publishX11CursorEnv(theme, cursorSize);
+     }
+ 
+     QString contents;
+diff -ruN a/kcms/krdb/krdb.h b/kcms/krdb/krdb.h
+--- a/kcms/krdb/krdb.h	2026-11-16 13:16:17.433684719 +0100
++++ b/kcms/krdb/krdb.h	2026-11-16 13:27:14.920082973 +0100
+@@ -19,3 +19,7 @@
+ void KRDB_EXPORT runRdb(unsigned int flags);
+ 
+ int KRDB_EXPORT xftDpi();
++
++// Logical kcminputrc cursor size, in device pixels on native X11.
++// Unchanged on Wayland and when logicalSize <= 0.
++int KRDB_EXPORT x11CursorDeviceSize(int logicalSize);
+diff -ruN a/shell/plasma-plasmashell.service.in b/shell/plasma-plasmashell.service.in
+--- a/shell/plasma-plasmashell.service.in	2026-11-10 08:30:19.000000000 +0100
++++ b/shell/plasma-plasmashell.service.in	2026-11-16 13:27:14.920082973 +0100
+@@ -1,6 +1,9 @@
+ [Unit]
+ Description=KDE Plasma Workspace
+ After=plasma-ksmserver.service
++# No-op on Wayland, where this unit is not in the transaction.
++# On X11, wait until phase 0 has written Xcursor.* and Xft.dpi.
++After=plasma-kcminit.service
+ PartOf=graphical-session.target
+ StartLimitIntervalSec=60s
+ StartLimitBurst=3
+diff -ruN a/startkde/startplasma.cpp b/startkde/startplasma.cpp
+--- a/startkde/startplasma.cpp	2026-11-16 13:16:17.492037107 +0100
++++ b/startkde/startplasma.cpp	2026-11-16 13:30:29.086024506 +0100
+@@ -15,6 +15,7 @@
+ 
+ #include <QDir>
+ #include <QEventLoop>
++#include <QLocale>
+ #include <QProcess>
+ #include <QStandardPaths>
+ #include <QTextStream>
+@@ -237,6 +238,44 @@
+ }
+ #endif
+ 
++namespace
++{
++qreal x11GlobalScale()
++{
++    KConfig globals(QStringLiteral("kdeglobals"));
++    const KConfigGroup kscreen = globals.group(QStringLiteral("KScreen"));
++    const QString factors = kscreen.readEntry(QStringLiteral("ScreenScaleFactors"), QString());
++    const auto parts = factors.split(QLatin1Char(';'), Qt::SkipEmptyParts);
++    for (const QString &part : parts) {
++        const int eq = part.indexOf(QLatin1Char('='));
++        if (eq < 0) {
++            continue;
++        }
++        bool ok = false;
++        const qreal value = QLocale::c().toDouble(part.mid(eq + 1), &ok);
++        if (ok && value > 0.0) {
++            return value;
++        }
++    }
++    if (kscreen.hasKey(QStringLiteral("ScaleFactor"))) {
++        const qreal scale = kscreen.readEntry(QStringLiteral("ScaleFactor"), 1.0);
++        if (scale > 0.0) {
++            return scale;
++        }
++    }
++    return 1.0;
++}
++
++int x11CursorDeviceSize(int logicalSize)
++{
++    if (logicalSize <= 0) {
++        logicalSize = 24;
++    }
++    const int device = qRound(logicalSize * x11GlobalScale());
++    return device > 0 ? device : logicalSize;
++}
++}
++
+ void setupCursor(bool wayland)
+ {
+ #ifdef XCURSOR_PATH
+@@ -246,14 +285,23 @@
+ #endif
+ 
+     // TODO: consider linking directly
++    // Wayland must not see a device-pixel XCURSOR_SIZE: kwin treats it as logical.
++    // runEnvironmentScripts() runs after this and can still override the variables.
+     if (!wayland) {
+         const KConfig cfg(QStringLiteral("kcminputrc"));
+         const KConfigGroup inputCfg = cfg.group(QStringLiteral("Mouse"));
+ 
+         const auto cursorTheme = inputCfg.readEntry("cursorTheme", QStringLiteral("breeze_cursors"));
+-        const auto cursorSize = inputCfg.readEntry("cursorSize", 24);
++        int logicalSize = inputCfg.readEntry("cursorSize", 24);
++        if (logicalSize <= 0) {
++            logicalSize = 24;
++        }
++        const int deviceSize = x11CursorDeviceSize(logicalSize);
+ 
+-        runSync(QStringLiteral("kapplymousetheme"), {cursorTheme, QString::number(cursorSize)});
++        qputenv("XCURSOR_THEME", cursorTheme.toUtf8());
++        qputenv("XCURSOR_SIZE", QByteArray::number(deviceSize));
++        // kapplymousetheme multiplies by the global scale itself.
++        runSync(QStringLiteral("kapplymousetheme"), {cursorTheme, QString::number(logicalSize)});
+     }
+ }
+ 
+diff -ruN a/startkde/systemd/plasma-workspace-x11.target b/startkde/systemd/plasma-workspace-x11.target
+--- a/startkde/systemd/plasma-workspace-x11.target	2026-11-16 13:16:17.440473602 +0100
++++ b/startkde/systemd/plasma-workspace-x11.target	2026-11-16 13:27:14.921562422 +0100
+@@ -1,4 +1,8 @@
+ [Unit]
+ Wants=plasma-kwin_x11.service
++# Phase 0 writes Xcursor.* and Xft.dpi. Without this, systemd boot never
++# starts kcminit and every client keeps the default Breeze cursor.
++Wants=plasma-kcminit.service
++Wants=plasma-kcminit-phase1.service
+ Requires=plasma-workspace.target
+ BindsTo=plasma-ksmserver.service
